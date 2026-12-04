@@ -60,9 +60,31 @@ def sample(page: str) -> dict:
     return call("/v1/data/lists/sample", {"page": page})
 
 
-def rows(page: str, key: str, max_cents: int, since: str = "", limit: int = 100, cursor: str = "") -> dict:
-    """Rows by API: 5 cents a row the first time this account gets it, free after. max_cents=0 only prices them."""
-    return call("/v1/data/lists/rows", {"page": page, "max_cents": max_cents, "since": since, "limit": limit, "cursor": cursor}, key)
+def rows(page: str, key: str, max_cents: int, since: str = "", limit: int = 100) -> dict:
+    """Rows by API: 5 cents a row the first time this account gets it, free after.
+
+    max_cents=0 charges nothing and prices what waits (rows_waiting, new_rows_waiting, price_cents_all).
+    Otherwise follows the cursor until max_cents is spent or the list ends."""
+    params = {"page": page, "since": since, "limit": limit}
+    if max_cents == 0:
+        return call("/v1/data/lists/rows", {**params, "max_cents": 0}, key)
+    out: dict = {"rows": [], "charged_rows": 0, "price_cents": 0}
+    cursor = ""
+    while out["price_cents"] < max_cents:
+        try:
+            reply = call("/v1/data/lists/rows", {**params, "max_cents": max_cents - out["price_cents"], "cursor": cursor}, key)
+        except ApiError as error:
+            if "HTTP 402" in str(error) and out["rows"]:  # the next page costs more than what is left
+                break
+            raise
+        out.update(title=reply.get("title"), columns=reply.get("columns") or out.get("columns"))
+        out["rows"] += [{k: v for k, v in r.items() if not k.startswith("_")} for r in reply.get("rows") or []]
+        out["charged_rows"] += reply.get("charged_rows") or 0
+        out["price_cents"] += reply.get("price_cents") or 0
+        cursor = reply.get("next_cursor") or ""
+        if not cursor:
+            break
+    return out
 
 
 def save_csv(data: dict, name: str) -> Path:
@@ -107,7 +129,10 @@ def main(argv: list[str]) -> int:
                 return 2
             most = int(args[args.index("--max-cents") + 1]) if "--max-cents" in args else 0
             data = rows(args[0], key, most)
-            print(f"{data['title']}: {len(data['rows'])} rows, {data['charged_rows']} charged, price {data['price_cents']} cents")
+            if most == 0:
+                print(json.dumps(data, indent=2))
+                return 0
+            print(f"{data.get('title')}: {len(data['rows'])} rows, {data['charged_rows']} charged, {data['price_cents']} cents spent")
             if data["rows"]:
                 print(f"saved to {save_csv(data, _slug(args[0]) + '_rows')}")
         else:
